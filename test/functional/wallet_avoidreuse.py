@@ -252,6 +252,59 @@ class AvoidReuseTest(BitcoinTestFramework):
         # getbalances should show no used, 5 btc trusted
         assert_balances(self.nodes[1], mine={"used": 0, "trusted": 5})
 
+        self.nodes[0].sendtoaddress(fundaddr, 10)
+        self.generate(self.nodes[0], 1)
+
+        # listunspent should show 2 total outputs (5, 10 btc), one unused (5), one reused (10)
+        assert_unspent(self.nodes[1], total_count=2, total_sum=15, reused_count=1, reused_sum=10)
+        # getbalances should show 10 used, 5 btc trusted
+        assert_balances(self.nodes[1], mine={"used": 10, "trusted": 5})
+
+        # node 1 should now have a balance of 5 (no dirty) or 15 (including dirty)
+        assert_approx(self.nodes[1].getbalance(), 5, 0.001)
+        assert_approx(self.nodes[1].getbalance(avoid_reuse=False), 15, 0.001)
+
+        # Only the reused 10 btc output could cover a 10 btc payment, so every
+        # RPC that selects coins automatically must refuse it.
+        assert_raises_rpc_error(-6, "Insufficient funds", self.nodes[1].sendtoaddress, retaddr, 10)
+        assert_raises_rpc_error(-6, "Insufficient funds", self.nodes[1].sendmany, "", {retaddr: 10})
+        assert_raises_rpc_error(-4, "Insufficient funds", self.nodes[1].send, {retaddr: 10})
+        for psbt_version in [0, 2]:
+            assert_raises_rpc_error(-4, "Insufficient funds", self.nodes[1].walletcreatefundedpsbt, inputs=[], outputs={retaddr: 10}, psbt_version=psbt_version)
+        raw = self.nodes[1].createrawtransaction([], {retaddr: 10})
+        assert_raises_rpc_error(-4, "Insufficient funds", self.nodes[1].fundrawtransaction, raw)
+
+        # The unused 5 btc output covers a 4 btc payment, so the funding RPCs
+        # succeed and select only that output, never the reused one.
+        reused_txid = [u["txid"] for u in self.nodes[1].listunspent() if u["reused"]][0]
+        for psbt_version in [0, 2]:
+            funded = self.nodes[1].walletcreatefundedpsbt(inputs=[], outputs={retaddr: 4}, psbt_version=psbt_version)
+            decoded = self.nodes[1].decodepsbt(funded["psbt"])
+            assert_equal(decoded["psbt_version"], psbt_version)
+            input_txids = [vin["txid"] for vin in decoded["tx"]["vin"]] if psbt_version == 0 else [psbt_in["previous_txid"] for psbt_in in decoded["inputs"]]
+            assert_equal(len(input_txids), 1)
+            assert reused_txid not in input_txids
+        raw = self.nodes[1].createrawtransaction([], {retaddr: 4})
+        funded = self.nodes[1].fundrawtransaction(raw)
+        input_txids = [vin["txid"] for vin in self.nodes[1].decoderawtransaction(funded["hex"])["vin"]]
+        assert_equal(len(input_txids), 1)
+        assert reused_txid not in input_txids
+        funded = self.nodes[1].send(outputs={retaddr: 4}, options={"add_to_wallet": False})
+        input_txids = [vin["txid"] for vin in self.nodes[1].decoderawtransaction(funded["hex"])["vin"]]
+        assert_equal(len(input_txids), 1)
+        assert reused_txid not in input_txids
+
+        self.nodes[1].sendtoaddress(retaddr, 4)
+
+        # listunspent should show 2 total outputs (1, 10 btc), one unused (1), one reused (10)
+        assert_unspent(self.nodes[1], total_count=2, total_sum=11, reused_count=1, reused_sum=10)
+        # getbalances should show 10 used, 1 btc trusted
+        assert_balances(self.nodes[1], mine={"used": 10, "trusted": 1})
+
+        # node 1 should now have about 1 btc left (no dirty) and 11 (including dirty)
+        assert_approx(self.nodes[1].getbalance(), 1, 0.001)
+        assert_approx(self.nodes[1].getbalance(avoid_reuse=False), 11, 0.001)
+
     def test_getbalances_used(self):
         '''
         getbalances and listunspent should pick up on reused addresses
