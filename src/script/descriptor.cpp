@@ -2213,6 +2213,8 @@ struct KeyParser {
     const SigningProvider* m_in;
     //! List of multipath expanded keys contained in the Miniscript.
     mutable std::vector<std::vector<std::unique_ptr<PubkeyProvider>>> m_keys;
+    //! The multipath branch of m_keys that KeyCompare and ToString look at.
+    mutable size_t m_branch{0};
     //! Used to detect key parsing errors within a Miniscript.
     mutable std::string m_key_parsing_error;
     //! The script context we're operating within (Tapscript or P2WSH).
@@ -2228,8 +2230,8 @@ struct KeyParser {
         // Deriving a hardened step needs the private key, so use the provider that was filled
         // while parsing, or the one we are inferring from, rather than an empty one.
         const SigningProvider& provider{m_out ? *m_out : (m_in ? *m_in : DUMMY_SIGNING_PROVIDER)};
-        const PubkeyProvider& key_a{*m_keys.at(a).at(0)};
-        const PubkeyProvider& key_b{*m_keys.at(b).at(0)};
+        const PubkeyProvider& key_a{*m_keys.at(a).at(m_branch)};
+        const PubkeyProvider& key_b{*m_keys.at(b).at(m_branch)};
         FlatSigningProvider out_a, out_b;
         const std::optional<CPubKey> pub_a{key_a.GetPubKey(0, provider, out_a)};
         const std::optional<CPubKey> pub_b{key_b.GetPubKey(0, provider, out_b)};
@@ -2260,7 +2262,7 @@ struct KeyParser {
 
     std::optional<std::string> ToString(const Key& key, bool&) const
     {
-        return m_keys.at(key).at(0)->ToString(PubkeyProvider::StringType::PUBLIC);
+        return m_keys.at(key).at(m_branch)->ToString(PubkeyProvider::StringType::PUBLIC);
     }
 
     template<typename I> std::optional<Key> FromPKBytes(I begin, I end) const
@@ -2710,6 +2712,21 @@ std::vector<std::unique_ptr<DescriptorImpl>> ParseScript(uint32_t& key_exp_index
                     return {};
                 }
             }
+
+            // The sanity check above only saw the keys of the first branch. Every branch is
+            // parsed again on its own when the wallet loads, so a duplicate in a later branch
+            // has to be rejected here as well.
+            for (size_t i = 1; i < num_multipath; ++i) {
+                parser.m_branch = i;
+                node->DuplicateKeyCheck(parser);
+                if (!node->CheckDuplicateKey()) {
+                    const auto* insane_node = &node.value();
+                    if (const auto sub = node->FindInsaneSub()) insane_node = sub;
+                    error = *insane_node->ToString(parser) + " is not sane: contains duplicate public keys";
+                    return {};
+                }
+            }
+            parser.m_branch = 0;
 
             // Build the final descriptors vector
             for (size_t i = 0; i < num_multipath; ++i) {

@@ -78,6 +78,31 @@ class ImportDescriptorsTest(BitcoinTestFramework):
             assert_equal(result[0]['error']['code'], error_code)
             assert_equal(result[0]['error']['message'], error_message)
 
+    def test_multipath_miniscript_duplicate_keys(self):
+        self.log.info("Test that a multipath miniscript with duplicate keys in a later branch is rejected")
+        node = self.nodes[1]
+        node.createwallet(wallet_name="miniscript_dupkeys", disable_private_keys=True, blank=True)
+        wallet = node.get_wallet_rpc("miniscript_dupkeys")
+        xpub = ExtendedPrivateKey.generate().pubkey().to_string()
+
+        # Branch 0 derives /0 and /2, branch 1 derives /1 twice. Only branch 0 is sane.
+        desc = f"wsh(and_v(v:pk({xpub}/<0;1>),pk({xpub}/<2;1>)))"
+        error = f"and_v(v:pk({xpub}/1),pk({xpub}/1)) is not sane: contains duplicate public keys"
+        self.test_importdesc({"desc": descsum_create(desc), "timestamp": "now"},
+                             success=False, error_code=-5, error_message=error, wallet=wallet)
+        assert_equal(wallet.listdescriptors()["descriptors"], [])
+
+        # Every stored descriptor is parsed again on load, so a stored insane branch
+        # would make the wallet unloadable.
+        wallet.unloadwallet()
+        node.loadwallet("miniscript_dupkeys")
+        assert_equal(wallet.listdescriptors()["descriptors"], [])
+
+        # The same expression with distinct paths in both branches imports fine.
+        desc = f"wsh(and_v(v:pk({xpub}/<0;1>),pk({xpub}/<2;3>)))"
+        self.test_importdesc({"desc": descsum_create(desc), "timestamp": "now"}, success=True, wallet=wallet)
+        assert_equal(len(wallet.listdescriptors()["descriptors"]), 2)
+
     def test_import_unused_key(self):
         self.log.info("Test import of unused(KEY)")
         self.nodes[0].createwallet(wallet_name="import_unused", blank=True)
@@ -1169,6 +1194,7 @@ class ImportDescriptorsTest(BitcoinTestFramework):
 
 
         self.test_import_unused_key()
+        self.test_multipath_miniscript_duplicate_keys()
         self.test_import_unused_key_existing()
         self.test_import_unused_noprivs()
         self.test_per_item_errors_are_reported_in_order()
